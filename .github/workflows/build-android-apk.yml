@@ -1,0 +1,170 @@
+# بيبني تطبيق Android (APK) بيفتح اللعبة من GitHub Pages في شاشة كاملة (TWA — Trusted Web Activity).
+# التطبيق بيحمّل اللعبة من الموقع، فأي تحديث للموقع بيوصل التطبيق براهو — ما محتاج APK جديد.
+#
+# التشغيل: تبويب Actions ← "Build Android APK" ← Run workflow
+#   أو: اعمل Release/tag اسمه apk-v1.0.0 (بيرفع الـ APK في صفحة Releases).
+# النتيجة: Artifacts في صفحة التشغيل (kordofan-apk) فيها:
+#   kordofan.apk، assetlinks.json (جاهز بالبصمة)، twa-manifest.json
+#
+# مفتاح التوقيع (اختياري لكن مهم): Settings ← Secrets and variables ← Actions:
+#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+# لو مافي، بيتعمل مفتاح مؤقت جديد كل مرة (التطبيق بيشتغل، بس كل نسخة جديدة لازم تمسح القديمة قبل ما تركّبها،
+# وبصمة assetlinks.json بتتغيّر). الشرح في android-twa/README.md.
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "رقم النسخة (مثلاً 1.0.0)"
+        required: false
+        default: "1.0.0"
+      site_url:
+        description: "رابط الموقع لو مختلف (اتركه فاضي = https://USER.github.io/REPO/)"
+        required: false
+        default: ""
+  push:
+    tags: ["apk-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    env:
+      KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Android SDK packages
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Version
+        id: ver
+        run: |
+          V="${{ github.event.inputs.version }}"
+          case "$GITHUB_REF_NAME" in apk-v*) V="${GITHUB_REF_NAME#apk-v}";; esac
+          [ -z "$V" ] && V=1.0.0
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "code=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+      - name: Check the site is live
+        run: |
+          O=$(echo "${{ github.repository_owner }}" | tr 'A-Z' 'a-z'); R="${{ github.event.repository.name }}"
+          URL="${{ github.event.inputs.site_url }}"
+          if [ -z "$URL" ]; then
+            if [ "$(echo "$R" | tr 'A-Z' 'a-z')" = "$O.github.io" ]; then URL="https://$O.github.io/"; else URL="https://$O.github.io/$R/"; fi
+          fi
+          case "$URL" in */) ;; *) URL="$URL/";; esac
+          echo "site: $URL"
+          curl -fsS "${URL}manifest.json" > /dev/null || { echo "::error::الموقع ما شغال: ${URL}manifest.json — شغّل Deploy to GitHub Pages الأول"; exit 1; }
+          echo "SITE_URL=$URL" >> "$GITHUB_ENV"
+
+      - name: Generate TWA project (Bubblewrap)
+        id: gen
+        working-directory: android-twa
+        env:
+          TWA_OWNER: ${{ github.repository_owner }}
+          TWA_REPO: ${{ github.event.repository.name }}
+          TWA_SITE_URL: ${{ env.SITE_URL }}
+          TWA_VERSION: ${{ steps.ver.outputs.version }}
+          TWA_CODE: ${{ steps.ver.outputs.code }}
+        run: |
+          npm install --no-audit --no-fund
+          node generate.mjs
+
+      - name: Signing key
+        run: |
+          set -e
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/android.keystore"
+            echo "KS_ALIAS=${KEY_ALIAS:-kordofan}" >> "$GITHUB_ENV"
+            echo "KS_STOREPASS=$KS_PASS" >> "$GITHUB_ENV"
+            echo "KS_KEYPASS=${KEY_PASS:-$KS_PASS}" >> "$GITHUB_ENV"
+            echo "KS_TEMP=0" >> "$GITHUB_ENV"
+          else
+            P=$(openssl rand -hex 16)
+            echo "::add-mask::$P"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/android.keystore" -alias kordofan -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$P" -keypass "$P" -dname "CN=Kordofan, O=Kordofan, C=SD" > /dev/null 2>&1
+            echo "KS_ALIAS=kordofan" >> "$GITHUB_ENV"
+            echo "KS_STOREPASS=$P" >> "$GITHUB_ENV"
+            echo "KS_KEYPASS=$P" >> "$GITHUB_ENV"
+            echo "KS_TEMP=1" >> "$GITHUB_ENV"
+            echo "::warning::مافي مفتاح توقيع في Secrets — اتعمل مفتاح مؤقت. البصمة بتتغيّر كل مرة (شوف android-twa/README.md)."
+          fi
+
+      - name: Build APK (Gradle)
+        working-directory: android-twa/build/project
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Sign APK
+        run: |
+          set -e
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          IN=$(ls android-twa/build/project/app/build/outputs/apk/release/*.apk | head -1)
+          mkdir -p out
+          "$BT/zipalign" -f -p 4 "$IN" out/aligned.apk
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/android.keystore" --ks-key-alias "$KS_ALIAS" \
+            --ks-pass "pass:$KS_STOREPASS" --key-pass "pass:$KS_KEYPASS" --out out/kordofan.apk out/aligned.apk
+          "$BT/apksigner" verify out/kordofan.apk
+          rm out/aligned.apk
+          cp android-twa/build/project/twa-manifest.json out/
+
+      - name: assetlinks.json (fingerprint)
+        run: |
+          set -e
+          FP=$(keytool -list -v -keystore "$RUNNER_TEMP/android.keystore" -alias "$KS_ALIAS" -storepass "$KS_STOREPASS" \
+               | grep -i "SHA256:" | head -1 | sed 's/.*SHA256: *//')
+          PKG="${{ steps.gen.outputs.package_id }}"
+          cat > out/assetlinks.json <<EOF
+          [{
+            "relation": ["delegate_permission/common.handle_all_urls"],
+            "target": {
+              "namespace": "android_app",
+              "package_name": "$PKG",
+              "sha256_cert_fingerprints": ["$FP"]
+            }
+          }]
+          EOF
+          HOST="${{ steps.gen.outputs.host }}"
+          {
+            echo "## 🐪 APK جاهز — النسخة ${{ steps.ver.outputs.version }} (${{ steps.ver.outputs.code }})"
+            echo ""
+            echo "- بيفتح: ${SITE_URL}"
+            echo "- Package: \`$PKG\`"
+            echo "- SHA-256: \`$FP\`"
+            [ "$KS_TEMP" = 1 ] && echo "- ⚠️ مفتاح مؤقت: البصمة دي بتتغيّر في التشغيل الجاي. ضيف Secrets عشان تثبت."
+            echo ""
+            echo "عشان شريط العنوان يختفي: ارفع assetlinks.json (في الـ Artifact) لـ **https://$HOST/.well-known/assetlinks.json**"
+            echo "(لموقع /REPO/ ده بيكون في ريبو اسمه \`$HOST\` — شوف android-twa/README.md)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kordofan-apk
+          path: out/
+          if-no-files-found: error
+
+      - name: Attach to GitHub Release (tags apk-v*)
+        if: startsWith(github.ref, 'refs/tags/apk-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/kordofan.apk
+            out/assetlinks.json
