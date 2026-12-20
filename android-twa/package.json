@@ -1,0 +1,8 @@
+{
+  "name": "kordofan-twa",
+  "private": true,
+  "description": "Generates the Android TWA project for the GitHub Pages build (run by .github/workflows/build-android-apk.yml)",
+  "type": "module",
+  "scripts": { "generate": "node generate.mjs" },
+  "dependencies": { "@bubblewrap/core": "1.28.1" }
+}
