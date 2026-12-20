@@ -1,0 +1,57 @@
+# ينشر نسخة الويب في GitHub Pages مع كل push على main (أو يدوياً من تبويب Actions).
+# بيشتغل في الحالتين:
+#   - ريبو النسخة بس (رفعته من المتصفح): الملفات في site/
+#   - ريبو المشروع كامل: الملفات في release/github-pages/site/
+# index.wasm (~32 MB) أكبر من حد الرفع من المتصفح (25 MB)، فهو مقسوم index.wasm.part1/2
+# وهنا بنجمعه ونتأكد من البصمة (index.wasm.sha256).
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare site
+        run: |
+          set -e
+          if [ -f site/index.html ]; then SRC=site; else SRC=release/github-pages/site; fi
+          echo "source: $SRC"
+          mkdir -p _site
+          cp -r "$SRC"/. _site/
+          cd _site
+          if ls index.wasm.part* >/dev/null 2>&1; then
+            cat $(ls index.wasm.part* | sort -V) > index.wasm
+            rm index.wasm.part*
+          fi
+          if [ -f index.wasm.sha256 ]; then
+            echo "$(cat index.wasm.sha256)  index.wasm" | sha256sum -c -
+            rm index.wasm.sha256
+          fi
+          test -f index.html && test -f index.wasm && test -f sw.js && test -f manifest.json
+          touch .nojekyll
+          ls -la
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4
